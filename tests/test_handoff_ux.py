@@ -6,6 +6,7 @@ The provider is always a fake transport. Nothing here reaches a network.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import itertools
 import os
 import re
@@ -466,12 +467,40 @@ class TestPage:
     """The dashboard page renders every state, with the export one tap away."""
 
     @pytest.fixture()
-    def app(self, db_path: str) -> Flask:
-        """Create the app on the test database."""
+    def page_clock(self, monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+        """Hold the page's clock at NOW, where every ``World`` writes its data.
+
+        The page decides whether a link has expired. Left on the wall clock
+        it would call a link made at NOW expired once enough real days had
+        passed, and these tests would start failing on that date.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(
+            "grocery_butler.fulfillment.handoffs.Handoffs",
+            functools.partial(Handoffs, clock=clock),
+        )
+        return clock
+
+    @pytest.fixture()
+    def app(self, db_path: str, page_clock: FakeClock) -> Flask:
+        """Create the app on the test database, on the held clock."""
         with patch.dict(os.environ, SECRET_ENV):
             application = create_app(db_path=db_path)
         application.config["TESTING"] = True
         return application
+
+    def test_the_page_tells_the_time_from_its_clock_not_the_wall(
+        self, app: Flask, db_path: str, page_clock: FakeClock
+    ) -> None:
+        """The same link is live at NOW and expired a year on."""
+        World(db_path).attempt()
+        live = self._page(app)
+
+        page_clock.now = NOW + dt.timedelta(days=365)
+        later = self._page(app)
+
+        assert 'data-state="created"' in live
+        assert 'data-state="expired"' in later
 
     def _page(self, app: Flask) -> str:
         """Fetch the handoff page."""
