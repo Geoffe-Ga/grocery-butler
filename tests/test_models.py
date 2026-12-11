@@ -13,11 +13,14 @@ from grocery_butler.models import (
     BrandPreferenceType,
     Ingredient,
     IngredientCategory,
+    IngredientInput,
     InventoryItem,
     InventoryStatus,
     InventoryUpdate,
+    OptionalDecision,
     OrganicPreference,
     ParsedMeal,
+    PlanMeal,
     PriceSensitivity,
     ShoppingListItem,
     Unit,
@@ -26,6 +29,7 @@ from grocery_butler.models import (
     coerce_category,
     coerce_category_optional,
     parse_unit,
+    parse_unit_strict,
 )
 
 # ---------------------------------------------------------------------------
@@ -274,6 +278,101 @@ class TestParseUnitWarningLogging:
             result = parse_unit("")
         assert result == Unit.EACH
         assert len(caplog.records) == 0
+
+
+class TestParseUnitStrict:
+    """Tests for parse_unit_strict, the parser for confirmed writes."""
+
+    @pytest.mark.parametrize("unit", list(Unit))
+    def test_every_canonical_value_is_accepted(self, unit: Unit) -> None:
+        """Each canonical unit value parses to its own member."""
+        assert parse_unit_strict(unit.value) is unit
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("cups", Unit.CUP),
+            ("gallon", Unit.GAL),
+            ("pounds", Unit.LB),
+            ("pkg", Unit.PACKAGE),
+            ("fluid ounce", Unit.FL_OZ),
+        ],
+    )
+    def test_documented_aliases_normalize(self, raw: str, expected: Unit) -> None:
+        """An alias resolves to its canonical unit."""
+        assert parse_unit_strict(raw) is expected
+
+    def test_case_and_whitespace_are_ignored(self) -> None:
+        """Surrounding whitespace and letter case do not matter."""
+        assert parse_unit_strict("  Cups\n") is Unit.CUP
+
+    def test_unit_member_passes_through(self) -> None:
+        """A Unit member is returned unchanged."""
+        assert parse_unit_strict(Unit.OZ) is Unit.OZ
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\t"])
+    def test_blank_is_a_count(self, blank: str) -> None:
+        """A blank unit is a legitimate "no unit", so it means each."""
+        assert parse_unit_strict(blank) is Unit.EACH
+
+    @pytest.mark.parametrize("raw", ["19 oz can", "foobar", "fl oz", "ozs"])
+    def test_unknown_unit_raises_without_echoing_it(self, raw: str) -> None:
+        """An unknown unit is refused, and the message never repeats it."""
+        with pytest.raises(ValueError, match="not a supported unit") as excinfo:
+            parse_unit_strict(raw)
+        assert raw not in str(excinfo.value)
+
+    @pytest.mark.parametrize("raw", [None, 5, 1.5, ["oz"]])
+    def test_non_text_unit_raises(self, raw: object) -> None:
+        """A unit that is not text is refused rather than stringified."""
+        with pytest.raises(ValueError, match="unit must be text"):
+            parse_unit_strict(raw)
+
+    def test_unknown_unit_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The caller is told, so the untrusted value stays out of the log."""
+        with (
+            caplog.at_level(logging.WARNING, logger="grocery_butler.models"),
+            pytest.raises(ValueError, match="not a supported unit"),
+        ):
+            parse_unit_strict("19 oz can")
+        assert caplog.records == []
+
+
+class TestIngredientInput:
+    """Tests for IngredientInput, the strict model for confirmed writes."""
+
+    def _payload(self, unit: object) -> dict[str, object]:
+        """Return an ingredient payload with the given unit."""
+        return {
+            "ingredient": "tomatoes",
+            "quantity": 1,
+            "unit": unit,
+            "category": "pantry_dry",
+        }
+
+    def test_is_an_ingredient(self) -> None:
+        """A validated input is usable wherever an Ingredient is."""
+        parsed = IngredientInput.model_validate(self._payload("cups"))
+        assert isinstance(parsed, Ingredient)
+        assert parsed.unit is Unit.CUP
+
+    def test_unknown_unit_is_a_validation_error(self) -> None:
+        """An unknown unit fails validation instead of becoming each."""
+        with pytest.raises(ValidationError) as excinfo:
+            IngredientInput.model_validate(self._payload("19 oz can"))
+        errors = excinfo.value.errors()
+        assert [e["loc"] for e in errors] == [("unit",)]
+        assert "not a supported unit" in errors[0]["msg"]
+
+    def test_ingredient_itself_stays_permissive(self) -> None:
+        """Legacy and LLM ingestion still falls back to each."""
+        assert Ingredient.model_validate(self._payload("19 oz can")).unit is Unit.EACH
+
+    def test_blank_name_is_still_refused(self) -> None:
+        """The inherited name rule still applies."""
+        payload = self._payload("oz") | {"ingredient": "  "}
+        with pytest.raises(ValidationError):
+            IngredientInput.model_validate(payload)
 
 
 class TestCoerceUnit:
@@ -627,3 +726,128 @@ class TestIngredientNamesAreNotBlank:
         item = InventoryItem(ingredient=" Olive Oil ", display_name="Olive Oil")
 
         assert item.ingredient == " Olive Oil "
+
+
+# ---------------------------------------------------------------------------
+# Optional ingredients and plan decisions (ADR 0025)
+# ---------------------------------------------------------------------------
+
+
+class TestOptionalIngredientModels:
+    """Tests for optionality on ingredients and decisions on plan meals."""
+
+    def _payload(self, **extra: object) -> dict[str, object]:
+        """Return an ingredient payload, with extra fields."""
+        return {
+            "ingredient": "Original Ruffles",
+            "quantity": 1,
+            "unit": "bag",
+            "category": "pantry_dry",
+            **extra,
+        }
+
+    @pytest.mark.parametrize("model", [Ingredient, IngredientInput])
+    def test_an_ingredient_is_required_unless_it_says_otherwise(
+        self, model: type[Ingredient]
+    ) -> None:
+        """A payload from before the field existed is a required ingredient."""
+        assert model.model_validate(self._payload()).is_optional is False
+
+    @pytest.mark.parametrize("model", [Ingredient, IngredientInput])
+    def test_an_optional_ingredient_keeps_its_other_fields(
+        self, model: type[Ingredient]
+    ) -> None:
+        """Optional is one more field, not a different kind of ingredient."""
+        parsed = model.model_validate(
+            self._payload(is_optional=True, notes="party size", is_pantry_item=True)
+        )
+
+        assert parsed.model_dump(mode="json") == {
+            "ingredient": "Original Ruffles",
+            "quantity": 1.0,
+            "unit": "bag",
+            "category": "pantry_dry",
+            "notes": "party size",
+            "is_pantry_item": True,
+            "is_optional": True,
+        }
+
+    def test_an_optional_input_still_needs_a_known_unit_and_a_quantity(self) -> None:
+        """Being optional never lets a unit or a quantity be guessed."""
+        with pytest.raises(ValidationError):
+            IngredientInput.model_validate(
+                self._payload(is_optional=True, unit="party size bag")
+            )
+        without_quantity = self._payload(is_optional=True)
+        del without_quantity["quantity"]
+        with pytest.raises(ValidationError):
+            IngredientInput.model_validate(without_quantity)
+
+    def test_optionality_must_be_a_boolean(self) -> None:
+        """A word that is not yes or no is refused."""
+        with pytest.raises(ValidationError):
+            IngredientInput.model_validate(self._payload(is_optional="sometimes"))
+
+    def test_a_meal_without_decisions_serializes_as_it_always_did(self) -> None:
+        """Older plans keep their stored form, and so their content hash."""
+        meal = PlanMeal(recipe_id=3, servings=4)
+
+        assert meal.model_dump(mode="json") == {"recipe_id": 3, "servings": 4}
+        assert meal.optional_decisions == []
+        assert meal.optional_token is None
+
+    def test_a_meal_with_decisions_serializes_them_and_never_its_token(self) -> None:
+        """The token is checked on the way in and is not part of a plan."""
+        meal = PlanMeal.model_validate(
+            {
+                "recipe_id": 3,
+                "servings": 4,
+                "optional_token": "abc",
+                "optional_decisions": [{"ingredient_id": 11, "include": True}],
+            }
+        )
+
+        assert meal.optional_token == "abc"
+        assert meal.model_dump(mode="json") == {
+            "recipe_id": 3,
+            "servings": 4,
+            "optional_decisions": [{"ingredient_id": 11, "include": True}],
+        }
+
+    def test_a_stored_meal_reads_back_equal(self) -> None:
+        """What a plan stores is what it loads."""
+        meal = PlanMeal(
+            recipe_id=3,
+            servings=4,
+            optional_decisions=[OptionalDecision(ingredient_id=11, include=False)],
+        )
+
+        assert PlanMeal.model_validate(meal.model_dump(mode="json")) == meal
+
+    @pytest.mark.parametrize(
+        "decision",
+        [
+            {"ingredient_id": 11, "include": "yes"},
+            {"ingredient_id": 11, "include": 1},
+            {"ingredient_id": "11", "include": True},
+            {"ingredient_id": True, "include": True},
+            {"ingredient_id": 11},
+            {"include": True},
+            {"ingredient_id": 11, "include": True, "amount": 2},
+        ],
+        ids=[
+            "word",
+            "number",
+            "id-as-text",
+            "id-as-boolean",
+            "no-answer",
+            "no-ingredient",
+            "extra-field",
+        ],
+    )
+    def test_a_decision_is_exactly_an_ingredient_and_a_boolean(
+        self, decision: dict[str, object]
+    ) -> None:
+        """Nothing is read as a yes or a no, and nothing else rides along."""
+        with pytest.raises(ValidationError):
+            OptionalDecision.model_validate(decision)

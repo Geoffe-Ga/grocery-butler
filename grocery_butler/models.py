@@ -16,8 +16,13 @@ from typing import Annotated, Any
 from pydantic import (
     AfterValidator,
     BaseModel,
+    ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictInt,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -283,6 +288,28 @@ _UNIT_ALIASES: dict[str, Unit] = {
 }
 
 
+# What a strict caller is told. It names the rule, not the rejected value.
+_UNKNOWN_UNIT_MESSAGE = (
+    "That is not a supported unit. Give one measurement per ingredient, "
+    "such as 19 oz or 1 can, not a compound size."
+)
+
+
+def _lookup_unit(raw: str) -> Unit | None:
+    """Look a unit string up among the canonical values and aliases.
+
+    Args:
+        raw: Raw unit string; case and surrounding whitespace are ignored.
+
+    Returns:
+        The matching Unit, or None if the string is not a known unit.
+    """
+    cleaned = raw.strip().lower()
+    with suppress(ValueError):
+        return Unit(cleaned)
+    return _UNIT_ALIASES.get(cleaned)
+
+
 def parse_unit(raw: str) -> Unit:
     """Parse a raw unit string into a Unit enum member.
 
@@ -300,14 +327,47 @@ def parse_unit(raw: str) -> Unit:
     """
     if not raw or not raw.strip():
         return Unit.EACH
-    cleaned = raw.strip().lower()
-    with suppress(ValueError):
-        return Unit(cleaned)
-    result = _UNIT_ALIASES.get(cleaned)
+    result = _lookup_unit(raw)
     if result is not None:
         return result
     logger.warning("parse_unit: unknown unit %r; falling back to Unit.EACH", raw)
     return Unit.EACH
+
+
+def parse_unit_strict(raw: object) -> Unit:
+    """Parse a unit for a confirmed write, refusing what it does not know.
+
+    Accepts the same canonical values and aliases as :func:`parse_unit`,
+    ignoring case and surrounding whitespace. A blank string still means
+    :attr:`Unit.EACH`, since "no unit" is a legitimate count. Anything else
+    raises instead of becoming ``each``: a caller that sends ``"19 oz can"``
+    must be told, because storing ``1 each`` would silently drop the size.
+
+    The messages describe the rule and never repeat the value, so they are
+    safe to return to an API caller. Nothing is logged for the same reason.
+
+    Args:
+        raw: The unit as the caller gave it.
+
+    Returns:
+        Matching Unit enum member.
+
+    Raises:
+        ValueError: If ``raw`` is not text, or is a nonblank unknown unit.
+    """
+    # A Unit member is itself text (StrEnum), so it takes the same path.
+    text = raw if isinstance(raw, str) else None
+    if text is None:
+        # ValueError, not TypeError: pydantic reports only the former as a
+        # validation error, and the caller sent bad data either way.
+        msg = "unit must be text."
+        raise ValueError(msg)
+    if not text.strip():
+        return Unit.EACH
+    result = _lookup_unit(text)
+    if result is None:
+        raise ValueError(_UNKNOWN_UNIT_MESSAGE)
+    return result
 
 
 def coerce_category(raw: object) -> IngredientCategory:
@@ -426,7 +486,13 @@ IngredientName = Annotated[str, AfterValidator(_require_name)]
 
 
 class Ingredient(BaseModel):
-    """A single ingredient with quantity and category."""
+    """A single ingredient with quantity and category.
+
+    ``is_optional`` marks an ingredient the recipe can be made without
+    (ADR 0025). It defaults to required. An optional ingredient is never
+    bought on its own authority: a member includes or excludes it each
+    time the recipe is planned.
+    """
 
     ingredient: IngredientName
     quantity: float
@@ -434,6 +500,7 @@ class Ingredient(BaseModel):
     category: IngredientCategory
     notes: str = ""
     is_pantry_item: bool = False
+    is_optional: bool = False
 
     @field_validator("unit", mode="before")
     @classmethod
@@ -447,6 +514,36 @@ class Ingredient(BaseModel):
             Normalized Unit enum member.
         """
         return _coerce_unit(v)
+
+
+class IngredientInput(Ingredient):
+    """An ingredient a caller is asking to save, validated strictly.
+
+    :class:`Ingredient` is permissive because it also reads LLM output and
+    legacy rows, where an unknown unit degrades to ``each``. A confirmed
+    write gets no such guess: an unknown unit is a validation error
+    (see :func:`parse_unit_strict`).
+
+    An ingredient holds exactly one measurement: a quantity and a unit.
+    Send ``19 oz`` or ``1 can``. A package count together with a package
+    size (``1 x 19 oz can``) cannot be represented.
+    """
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def _normalize_unit(cls, v: object) -> Unit:
+        """Parse the unit strictly, replacing the permissive parent rule.
+
+        Args:
+            v: Raw value (string, Unit, or other).
+
+        Returns:
+            Normalized Unit enum member.
+
+        Raises:
+            ValueError: If the unit is not text or is not a known unit.
+        """
+        return parse_unit_strict(v)
 
 
 class ParsedMeal(BaseModel):
@@ -1005,14 +1102,106 @@ class ObservationBatch(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class OptionalDecision(BaseModel):
+    """A member's answer about one optional recipe ingredient (ADR 0025).
+
+    ``ingredient_id`` is the id the confirmation requirement gave for the
+    ingredient, and must be a real integer. ``include`` must be a real
+    boolean: nothing is read as a yes or a no.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ingredient_id: StrictInt
+    include: StrictBool
+
+
 class PlanMeal(BaseModel):
     """A saved recipe a member wants to shop for.
 
     ``servings`` defaults to the recipe's own default when omitted.
+
+    ``optional_decisions`` answers the recipe's optional ingredients, one
+    decision each, and ``optional_token`` says which question they answer
+    (ADR 0025). The token is checked when a plan is built and is never
+    stored or returned. A meal with no decisions serializes exactly as it
+    did before optional ingredients existed, so older plans keep their
+    content hash.
     """
 
     recipe_id: int
     servings: int | None = Field(default=None, ge=1)
+    optional_decisions: list[OptionalDecision] = Field(default_factory=list)
+    optional_token: str | None = Field(default=None, exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_decisions(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        """Leave ``optional_decisions`` out when there are none.
+
+        Args:
+            handler: Pydantic's own serializer for this model.
+
+        Returns:
+            The meal's data, without an empty ``optional_decisions``.
+        """
+        data: dict[str, Any] = handler(self)
+        if not data.get("optional_decisions"):
+            data.pop("optional_decisions", None)
+        return data
+
+
+class OptionalIngredientChoice(BaseModel):
+    """One optional ingredient a member has to decide on for a meal.
+
+    The amount is the recipe's own, scaled to the servings asked for. It
+    is never estimated.
+    """
+
+    ingredient_id: int
+    ingredient: str
+    quantity: float
+    unit: Unit
+    category: IngredientCategory
+    notes: str
+    is_pantry_item: bool
+
+
+class MealOptionalChoices(BaseModel):
+    """The optional ingredients of one meal on a plan request (ADR 0025).
+
+    ``optional_token`` fingerprints this exact question: the recipe, the
+    servings and every optional ingredient with its amount. Decisions sent
+    with a different token are stale.
+    """
+
+    recipe_id: int
+    recipe: str
+    servings: int
+    optional_token: str
+    optional_ingredients: list[OptionalIngredientChoice]
+
+
+class OptionalProblemKind(StrEnum):
+    """Why a set of optional-ingredient decisions was refused."""
+
+    MISSING = "missing"
+    UNKNOWN = "unknown"
+    DUPLICATE = "duplicate"
+    STALE = "stale"
+
+
+class OptionalDecisionProblem(BaseModel):
+    """One thing wrong with the decisions sent for a meal.
+
+    ``ingredient_id`` is None for a stale answer, which concerns the whole
+    meal.
+    """
+
+    recipe_id: int
+    ingredient_id: int | None
+    problem: OptionalProblemKind
 
 
 class PlanAmount(BaseModel):

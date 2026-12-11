@@ -33,7 +33,8 @@ from grocery_butler.models import (
     IngredientCategory,
     InventoryItem,
     InventoryStatus,
-    parse_unit,
+    Unit,
+    parse_unit_strict,
 )
 from grocery_butler.observability import init_observability
 from grocery_butler.pantry_manager import PantryManager
@@ -840,22 +841,18 @@ def _register_recipe_routes(app: Flask) -> None:
         )
 
     @app.route("/recipes/add", methods=["GET", "POST"])
-    def recipe_add() -> str | Response:
+    def recipe_add() -> str | Response | tuple[str, int]:
         """Handle recipe add form display and submission.
 
         GET: Render the add recipe form.
         POST: Process form data and create a new recipe.
 
         Returns:
-            Rendered form HTML or redirect to recipe detail.
+            Rendered form HTML, a redirect to the new recipe's detail page,
+            or the form filled in again with a 400 if it was refused.
         """
         if request.method == "GET":
-            categories = [cat.value for cat in IngredientCategory]
-            return render_template(
-                "recipe_add.html",
-                active_page="recipes",
-                categories=categories,
-            )
+            return _render_recipe_add_form(_BLANK_RECIPE_FORM)
 
         return _handle_recipe_add_post(app)
 
@@ -906,14 +903,92 @@ def _register_recipe_routes(app: Flask) -> None:
         return redirect(url_for("recipes"))
 
 
-def _handle_recipe_add_post(app: Flask) -> Response:
+# A fresh add-recipe form: no name, four servings, one empty ingredient row.
+_BLANK_RECIPE_ROW: dict[str, str | bool] = {
+    "name": "",
+    "qty": "1",
+    "unit": "",
+    "category": "",
+    "pantry": False,
+}
+_BLANK_RECIPE_FORM: dict[str, Any] = {
+    "name": "",
+    "servings": "4",
+    "rows": [_BLANK_RECIPE_ROW],
+}
+
+
+def _render_recipe_add_form(values: dict[str, Any]) -> str:
+    """Render the add-recipe form holding the given values.
+
+    Args:
+        values: The recipe ``name``, ``servings`` and ingredient ``rows`` to
+            show, each as the text to put in its field.
+
+    Returns:
+        Rendered form HTML.
+    """
+    return render_template(
+        "recipe_add.html",
+        active_page="recipes",
+        categories=[cat.value for cat in IngredientCategory],
+        units=[unit.value for unit in Unit],
+        form=values,
+    )
+
+
+def _submitted_recipe_form() -> dict[str, Any]:
+    """Collect what the member typed into the add-recipe form, unparsed.
+
+    Every submitted ingredient row is kept in its position, blank ones
+    included, so a row keeps the number an error message gave it.
+
+    Returns:
+        The recipe ``name``, ``servings`` and ingredient ``rows`` as typed.
+        There is always at least one row, so the form has one to fill.
+    """
+    rows: list[dict[str, str | bool]] = []
+    idx = 0
+    while f"ing_name_{idx}" in request.form:
+        rows.append(
+            {
+                "name": request.form.get(f"ing_name_{idx}", ""),
+                "qty": request.form.get(f"ing_qty_{idx}", ""),
+                "unit": request.form.get(f"ing_unit_{idx}", ""),
+                "category": request.form.get(f"ing_category_{idx}", ""),
+                "pantry": request.form.get(f"ing_pantry_{idx}") == "on",
+            }
+        )
+        idx += 1
+    return {
+        "name": request.form.get("name", ""),
+        "servings": request.form.get("servings", ""),
+        "rows": rows or [_BLANK_RECIPE_ROW],
+    }
+
+
+def _refuse_recipe_add(message: str) -> tuple[str, int]:
+    """Show the add-recipe form again with an error, keeping what was typed.
+
+    Args:
+        message: What was wrong, shown above the form.
+
+    Returns:
+        The filled-in form and a 400 status. Nothing has been saved.
+    """
+    flash(message, "error")
+    return _render_recipe_add_form(_submitted_recipe_form()), 400
+
+
+def _handle_recipe_add_post(app: Flask) -> Response | tuple[str, int]:
     """Process the recipe add form POST submission.
 
     Args:
         app: Flask application instance.
 
     Returns:
-        Redirect to the new recipe detail or back to the form.
+        A redirect to the new recipe's detail page, or the form filled in
+        again with a 400 if the submission was refused.
     """
     from grocery_butler.models import ParsedMeal
 
@@ -921,19 +996,20 @@ def _handle_recipe_add_post(app: Flask) -> Response:
     servings_raw = request.form.get("servings", "4").strip()
 
     if not name:
-        flash("Recipe name is required.", "error")
-        return redirect(url_for("recipe_add"))
+        return _refuse_recipe_add("Recipe name is required.")
 
     servings = _parse_int(servings_raw)
     if servings is None:
-        flash("Servings must be a number.", "error")
-        return redirect(url_for("recipe_add"))
+        return _refuse_recipe_add("Servings must be a number.")
 
-    ingredients = _parse_ingredient_form_rows()
+    try:
+        ingredients = _parse_ingredient_form_rows()
+    except ValueError as exc:
+        # The message names the row and the rule, never the value typed.
+        return _refuse_recipe_add(str(exc))
 
     if not ingredients:
-        flash("At least one ingredient is required.", "error")
-        return redirect(url_for("recipe_add"))
+        return _refuse_recipe_add("At least one ingredient is required.")
 
     meal = ParsedMeal(
         name=name,
@@ -950,8 +1026,7 @@ def _handle_recipe_add_post(app: Flask) -> Response:
     try:
         recipe_id = recipe_store.save_recipe(meal)
     except IntegrityError:
-        flash(f"A recipe named '{name}' already exists.", "error")
-        return redirect(url_for("recipe_add"))
+        return _refuse_recipe_add(f"A recipe named '{name}' already exists.")
     flash(f"Recipe '{name}' saved.", "success")
     return redirect(url_for("recipe_detail", recipe_id=recipe_id))
 
@@ -959,8 +1034,15 @@ def _handle_recipe_add_post(app: Flask) -> Response:
 def _parse_ingredient_form_rows() -> list[Ingredient]:
     """Parse ingredient rows from the add recipe form.
 
+    A member's unit is a confirmed write, so it is parsed strictly: an
+    unknown unit is refused instead of being stored as ``each``.
+
     Returns:
         List of Ingredient models from form data.
+
+    Raises:
+        ValueError: If a row's unit is not a supported unit. The message
+            says which ingredient, counting from one as the form shows them.
     """
     from grocery_butler.models import Ingredient
 
@@ -979,7 +1061,11 @@ def _parse_ingredient_form_rows() -> list[Ingredient]:
 
         qty = _parse_float(request.form.get(f"ing_qty_{idx}", "0").strip(), 0.0)
 
-        unit = request.form.get(f"ing_unit_{idx}", "").strip()
+        try:
+            unit = parse_unit_strict(request.form.get(f"ing_unit_{idx}", ""))
+        except ValueError as exc:
+            msg = f"Ingredient {idx + 1}: {exc}"
+            raise ValueError(msg) from exc
         cat_raw = request.form.get(f"ing_category_{idx}", "other").strip()
         is_pantry = request.form.get(f"ing_pantry_{idx}") == "on"
 
@@ -989,7 +1075,7 @@ def _parse_ingredient_form_rows() -> list[Ingredient]:
             Ingredient(
                 ingredient=ing_name.lower(),
                 quantity=qty,
-                unit=parse_unit(unit),
+                unit=unit,
                 category=category,
                 is_pantry_item=is_pantry,
             )
@@ -1118,7 +1204,10 @@ def _register_shopping_list_routes(app: Flask) -> None:
         back to stub/simple-dedup paths otherwise), and flashes success
         only for meals that actually resolved plus a warning naming any
         that didn't, instead of unconditionally claiming success
-        (Issue #66). The resulting list is persisted via
+        (Issue #66). A meal with an optional ingredient is refused with a
+        message naming it, and nothing is saved (ADR 0025): this form has
+        no way to ask a person to include or exclude it. The resulting list
+        is persisted via
         :class:`~grocery_butler.shopping_list_store.ShoppingListStore`
         (Issue #65: previously stored in the session cookie, which caps
         out around 4KB and is scoped to a single browser). Any stale
@@ -1146,7 +1235,10 @@ def _register_shopping_list_routes(app: Flask) -> None:
         recipe_store = RecipeStore(db_path)
         pantry_mgr = PantryManager(db_path)
 
-        from grocery_butler.consolidator import Consolidator
+        from grocery_butler.consolidator import (
+            Consolidator,
+            UndecidedOptionalIngredientsError,
+        )
         from grocery_butler.meal_parser import MealParser
         from grocery_butler.shopping_list_store import ShoppingListStore
 
@@ -1156,9 +1248,19 @@ def _register_shopping_list_routes(app: Flask) -> None:
         consolidator = Consolidator(anthropic_client=client)
         pantry_staples = recipe_store.get_pantry_staple_names()
         restock_queue = pantry_mgr.get_restock_queue()
-        shopping_items = consolidator.consolidate(
-            parsed_meals, restock_queue, pantry_staples
-        )
+        try:
+            shopping_items = consolidator.consolidate(
+                parsed_meals, restock_queue, pantry_staples
+            )
+        except UndecidedOptionalIngredientsError as exc:
+            # An optional ingredient is never added or left off for someone
+            # (ADR 0025), and this form has no way to ask.
+            flash(
+                f"{exc} This page can't ask about optional ingredients yet;"
+                " plan these meals through OpenClaw.",
+                "error",
+            )
+            return redirect(url_for("shopping_list"))
 
         ShoppingListStore(db_path).save_list(shopping_items)
         session.pop("shopping_list_items", None)

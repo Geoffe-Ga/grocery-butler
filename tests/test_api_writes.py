@@ -35,6 +35,7 @@ from grocery_butler.models import (
     InventoryItem,
     InventoryStatus,
     ParsedMeal,
+    Unit,
 )
 from grocery_butler.pantry_manager import PantryManager
 from grocery_butler.recipe_store import RecipeStore
@@ -594,6 +595,103 @@ def test_recipes_save_error_does_not_echo_the_payload(
     assert "two-and-a-bit" not in error
 
 
+def _one_ingredient(unit: Any) -> list[dict[str, Any]]:
+    """Return a one-ingredient list measured in the given unit."""
+    return [
+        {
+            "ingredient": "crushed tomatoes",
+            "quantity": 1,
+            "unit": unit,
+            "category": "pantry_dry",
+        }
+    ]
+
+
+def test_recipes_save_rejects_an_unknown_unit(
+    client: FlaskClient, auth_headers: AuthHeaderFactory, recipe_store: RecipeStore
+) -> None:
+    """A compound size is a 400 naming the ingredient, and saves nothing.
+
+    Regression: ``"19 oz can"`` used to be stored as ``1 each``, silently
+    dropping the 19 oz package size.
+    """
+    ingredients = [
+        {"ingredient": "penne", "quantity": 1, "unit": "lb", "category": "pantry_dry"},
+        *_one_ingredient("19 oz can"),
+    ]
+    before = recipe_store.list_recipes()
+
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=ingredients),
+        )
+
+    assert response.status_code == 400
+    error = response.get_json()["error"]
+    assert error.startswith("invalid ingredient 2: ")
+    assert "not a supported unit" in error
+    assert "19 oz can" not in error
+    assert recipe_store.list_recipes() == before
+
+
+@pytest.mark.parametrize("unit", [None, 19, ["oz"]])
+def test_recipes_save_rejects_a_non_text_unit(
+    client: FlaskClient,
+    auth_headers: AuthHeaderFactory,
+    recipe_store: RecipeStore,
+    unit: Any,
+) -> None:
+    """A unit that is not text is a 400, not a stringified guess."""
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=_one_ingredient(unit)),
+        )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "invalid ingredient 1: unit must be text."}
+    assert recipe_store.list_recipes() == []
+
+
+@pytest.mark.parametrize(
+    ("unit", "stored_unit"),
+    [
+        ("oz", Unit.OZ),
+        ("cups", Unit.CUP),
+        ("gallon", Unit.GAL),
+        ("  Cans ", Unit.CAN),
+        ("", Unit.EACH),
+    ],
+)
+def test_recipes_save_normalizes_known_units(
+    client: FlaskClient,
+    auth_headers: AuthHeaderFactory,
+    recipe_store: RecipeStore,
+    unit: str,
+    stored_unit: Unit,
+) -> None:
+    """Canonical units and aliases save, stored as the canonical unit."""
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=_one_ingredient(unit)),
+        )
+
+    assert response.status_code == 201
+    payload = response.get_json()
+    assert payload["purchase_items"][0]["unit"] == stored_unit.value
+    stored = recipe_store.get_recipe_by_id(payload["id"])
+    assert stored is not None
+    assert [i.unit for i in stored.purchase_items] == [stored_unit]
+
+
 @pytest.mark.parametrize("servings", ["four", 0, -2, True])
 def test_recipes_save_rejects_bad_servings(
     client: FlaskClient, auth_headers: AuthHeaderFactory, servings: Any
@@ -657,3 +755,166 @@ def test_recipes_delete_unknown_404(
         )
     assert response.status_code == 404
     assert "error" in response.get_json()
+
+
+# ---------------------------------------------------------------------------
+# Optional ingredients on /recipes/save and the recipe reads (ADR 0025)
+# ---------------------------------------------------------------------------
+
+
+def _sandwich_ingredients() -> list[dict[str, Any]]:
+    """Return one required ingredient and two optional ones, all measured."""
+    return [
+        {
+            "ingredient": "chicken breast",
+            "quantity": 1,
+            "unit": "lb",
+            "category": "meat",
+        },
+        {
+            "ingredient": "Original Ruffles",
+            "quantity": 1,
+            "unit": "bag",
+            "category": "pantry_dry",
+            "notes": "party size",
+            "is_optional": True,
+        },
+        {
+            "ingredient": "hot sauce",
+            "quantity": 1,
+            "unit": "dash",
+            "category": "pantry_dry",
+            "is_pantry_item": True,
+            "is_optional": True,
+        },
+    ]
+
+
+def test_recipes_save_stores_and_returns_optionality(
+    client: FlaskClient, recipe_store: RecipeStore, auth_headers: AuthHeaderFactory
+) -> None:
+    """An optional ingredient keeps every ordinary field, and says it is optional."""
+    body = _recipe_body(name="Chicken Sandwiches", ingredients=_sandwich_ingredients())
+
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(client, "/api/v1/recipes/save", auth_headers, body)
+        path = f"/api/v1/recipes/{response.get_json()['id']}"
+        read = client.get(path, headers=auth_headers("GET", path))
+
+    assert response.status_code == 201
+    saved = response.get_json()
+    assert read.get_json() == saved
+    assert saved["purchase_items"] == [
+        {
+            "ingredient": "chicken breast",
+            "quantity": 1.0,
+            "unit": "lb",
+            "category": "meat",
+            "notes": "",
+            "is_pantry_item": False,
+            "is_optional": False,
+        },
+        {
+            "ingredient": "Original Ruffles",
+            "quantity": 1.0,
+            "unit": "bag",
+            "category": "pantry_dry",
+            "notes": "party size",
+            "is_pantry_item": False,
+            "is_optional": True,
+        },
+    ]
+    assert saved["pantry_items"] == [
+        {
+            "ingredient": "hot sauce",
+            "quantity": 1.0,
+            "unit": "dash",
+            "category": "pantry_dry",
+            "notes": "",
+            "is_pantry_item": True,
+            "is_optional": True,
+        }
+    ]
+    stored = recipe_store.get_recipe_by_id(saved["id"])
+    assert stored is not None
+    assert [i.is_optional for i in stored.purchase_items] == [False, True]
+
+
+def test_recipes_save_without_the_field_saves_required_ingredients(
+    client: FlaskClient, recipe_store: RecipeStore, auth_headers: AuthHeaderFactory
+) -> None:
+    """A client that has never heard of is_optional keeps working."""
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(client, "/api/v1/recipes/save", auth_headers, _recipe_body())
+
+    assert response.status_code == 201
+    saved = response.get_json()
+    assert [i["is_optional"] for i in saved["purchase_items"]] == [False]
+    assert [i["is_optional"] for i in saved["pantry_items"]] == [False]
+    stored = recipe_store.get_recipe_by_id(saved["id"])
+    assert stored is not None
+    assert not any(
+        i.is_optional for i in [*stored.purchase_items, *stored.pantry_items]
+    )
+
+
+def test_recipes_save_rejects_an_optional_flag_that_is_not_a_boolean(
+    client: FlaskClient, auth_headers: AuthHeaderFactory, recipe_store: RecipeStore
+) -> None:
+    """Optionality is yes or no; anything else is a 400 and saves nothing."""
+    ingredients = _sandwich_ingredients()
+    ingredients[1]["is_optional"] = "sometimes"
+
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=ingredients),
+        )
+
+    assert response.status_code == 400
+    error = response.get_json()["error"]
+    assert error.startswith("invalid ingredient 2: ")
+    assert "sometimes" not in error
+    assert recipe_store.list_recipes() == []
+
+
+def test_recipes_save_still_refuses_an_unknown_unit_on_an_optional_ingredient(
+    client: FlaskClient, auth_headers: AuthHeaderFactory, recipe_store: RecipeStore
+) -> None:
+    """Being optional does not loosen the rule that units are never guessed."""
+    ingredients = _sandwich_ingredients()
+    ingredients[1]["unit"] = "party size bag"
+
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=ingredients),
+        )
+
+    assert response.status_code == 400
+    assert "not a supported unit" in response.get_json()["error"]
+    assert recipe_store.list_recipes() == []
+
+
+def test_recipes_save_requires_a_quantity_on_an_optional_ingredient(
+    client: FlaskClient, auth_headers: AuthHeaderFactory, recipe_store: RecipeStore
+) -> None:
+    """An optional ingredient with no stated quantity is not given one."""
+    ingredients = _sandwich_ingredients()
+    del ingredients[1]["quantity"]
+
+    with patch.dict(os.environ, SECRET_ENV):
+        response = _post(
+            client,
+            "/api/v1/recipes/save",
+            auth_headers,
+            _recipe_body(ingredients=ingredients),
+        )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"].startswith("invalid ingredient 2: ")
+    assert recipe_store.list_recipes() == []
