@@ -7,11 +7,12 @@
 
 Households run on a quiet, unrecognized layer of work: someone notices the
 peanut butter is low, mentally cross-references it against tomorrow's lunches,
-remembers that one kid won't eat the crunchy kind, checks last week's receipt
-to avoid double-buying, and threads it all into a coherent shopping trip. That
-labor is largely **invisible**. It doesn't show up on a calendar, doesn't get
-billed, and doesn't get thanked. When the person doing it is unavailable, sick,
-or finally tired of doing it, the household feels the absence immediately.
+remembers which kind is the one that actually gets eaten, checks last week's
+receipt to avoid double-buying, and threads it all into a coherent shopping
+trip. That labor is largely **invisible**. It doesn't show up on a calendar,
+doesn't get billed, and doesn't get thanked. When the person doing it is
+unavailable, sick, or finally tired of doing it, the household feels the
+absence immediately.
 
 **Grocery Butler** is the household's durable system of record for that work.
 It helps a household answer four questions reliably:
@@ -40,7 +41,7 @@ The product direction, epics, and delivery sequence live in
 [`docs/OPENCLAW_ERP_BACKLOG.md`](docs/OPENCLAW_ERP_BACKLOG.md). Architecture
 decisions are recorded in [`docs/adr/`](docs/adr/README.md).
 
-The next step on that sequence is a four-week dogfood in one household. How
+The next step on that sequence is a four-week pilot in everyday use. How
 it runs and what it records are in
 [`docs/operations/dogfood-protocol.md`](docs/operations/dogfood-protocol.md).
 
@@ -648,7 +649,7 @@ unchanged. The blueprint lives in `grocery_butler/api.py` and is registered by
   [`docs/api/v2.md`](docs/api/v2.md#optional-ingredients).
 - **Safety:** destructive actions follow draft → confirm → execute. Staging
   returns a `pending_confirmation` action id with a 5-minute expiry; nothing
-  executes until RubotPaul confirms after Geoff replies "confirm" in chat.
+  executes until RubotPaul confirms after a member replies "confirm" in chat.
   Resolved actions record a terminal status of `approved`, `denied`,
   `expired`, or `failed` (a claimed action whose execution failed). Rows
   from the retired Safeway order flow remain in the audit table as history.
@@ -672,7 +673,7 @@ The contract is [`docs/api/v2.md`](docs/api/v2.md); the reasons are in
 - **Same token, same tailnet guard** as `/api/v1`.
 - **Every change names a household member** in `X-Household-Member`
   ([ADR 0002](docs/adr/0002-single-household-pilot-with-named-members.md)).
-  The audit trail records `member@channel`, for example `geoff@rubotpaul`.
+  The audit trail records `member@channel`, for example `sam@rubotpaul`.
 - **Every change carries an `Idempotency-Key`.** A retry returns the first
   response and changes nothing.
 - **Every error has a stable code**:
