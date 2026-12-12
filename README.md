@@ -41,9 +41,8 @@ The product direction, epics, and delivery sequence live in
 [`docs/OPENCLAW_ERP_BACKLOG.md`](docs/OPENCLAW_ERP_BACKLOG.md). Architecture
 decisions are recorded in [`docs/adr/`](docs/adr/README.md).
 
-The next step on that sequence is a four-week pilot in everyday use. How
-it runs and what it records are in
-[`docs/operations/dogfood-protocol.md`](docs/operations/dogfood-protocol.md).
+How the product is piloted in everyday use, and what a pilot records, are
+in [`docs/operations/dogfood-protocol.md`](docs/operations/dogfood-protocol.md).
 
 ## Table of Contents
 
@@ -69,32 +68,41 @@ it runs and what it records are in
 
 Grocery Butler runs the household side of the provisioning loop:
 
-1. **Capture recipes.** Describe a meal in natural language; Claude parses it
+1. **Know what the household keeps.** Each item has one identity with its
+   aliases, a category, a staple policy, and optional preferences such as a
+   brand or a size.
+2. **Record what was seen.** Members say an item is `on_hand`, `low`, or
+   `out` from any channel. Each statement is kept as an observation with who
+   said it and when. An item's state is derived from the latest one and
+   goes back to `unknown` when that grows old. What OpenClaw reads from a
+   photo or a message arrives as a proposal for a member to review.
+3. **Track what is needed, and why.** Low stock, running out, a staple
+   policy, a recipe, or a plain request each raise a need on the item. A
+   person approves, defers, or dismisses it.
+4. **Capture recipes.** Describe a meal in natural language; Claude parses it
    into structured ingredients with quantities, units, and categories.
-2. **Track inventory.** The household marks items as `on_hand`, `low`, or
-   `out` from any channel. Items go onto the **restock queue** automatically.
-3. **Plan a week.** Given a list of meal names, the system pulls saved recipes
-   (or parses new ones), scales them to your default servings, and emits a
-   consolidated, retailer-neutral shopping list grouped by store aisle.
-4. **Respect what's already true.** Pantry staples are excluded by default,
-   restock items are added unconditionally, and brand preferences and dietary
-   rules are applied at consolidation time.
-5. **Hand off, don't check out.** The shopping list is the end of Grocery
-   Butler's job today. You (or OpenClaw, in your own logged-in session) take
-   it to any store; the retailer's own surface owns the cart, payment, and
-   checkout. See [Retailer Integration Status](#retailer-integration-status).
+5. **Build a shopping plan.** Plain code turns approved needs, and
+   optionally saved recipes, into a numbered plan that never changes, with
+   every reason a line is on it. Allergen and dietary rules are enforced or
+   reported, never dropped.
+6. **Hand off, don't check out.** A plan leaves as a list export for any
+   store or, behind a member's approval, as an Instacart shopping list link.
+   The retailer's own surface owns the cart, payment, and checkout. See
+   [Retailer Integration Status](#retailer-integration-status).
+7. **Record what came home.** A receipt is reviewed line by line, and only
+   the lines a member confirms update needs and inventory.
+8. **Ask only when it is worth asking.** A small number of check reminders
+   a day point at items whose state is unknown or stale.
 
-The target workflow the backlog builds toward adds photo-based inventory
-capture through OpenClaw, an append-only observation ledger with confidence
-and provenance, explicit replenishment needs, and reconciliation of what
-actually arrived. See
-[Target workflow](docs/OPENCLAW_ERP_BACKLOG.md#target-workflow).
+The older weekly shopping list is also available through `/api/v1`, the
+dashboard, and the CLI: meal names in, one consolidated list out, with
+pantry staples left off and the restock queue added.
 
 ## Architecture
 
 Grocery Butler is a **small monolith with one source of truth**. A single
 shared database and domain layer sit behind thin channel adapters. OpenClaw
-(today through RubotPaul, an OpenClaw assistant) is the primary
+(through RubotPaul, an OpenClaw assistant) is the primary
 operator; the web dashboard and CLI cover direct use.
 
 ```
@@ -137,9 +145,10 @@ operator; the web dashboard and CLI cover direct use.
 
 ### Layers
 
-**Adapters (channels).** `api.py` (the `/api/v1` blueprint OpenClaw calls),
-`app.py` (Flask HTML dashboard), and `cli.py` (argparse). `bot.py` (Discord)
-is retired from production. Adapters parse channel-specific input, call into
+**Adapters (channels).** `api_v2.py` (the `/api/v2` capability API) and
+`api.py` (the older `/api/v1` blueprint), both called by OpenClaw; `app.py`
+(Flask HTML dashboard); and `cli.py` (argparse). `bot.py` (Discord) runs locally only.
+Adapters parse channel-specific input, call into
 the domain services, and format output. No business rules live here.
 
 **Domain services**, the heart of the system:
@@ -151,12 +160,25 @@ the domain services, and format output. No business rules live here.
 | `pantry_manager.py` | Household inventory CRUD, restock queue, and natural-language inventory updates. |
 | `consolidator.py` | Merge ingredients across multiple meals into a single deduplicated shopping list, applying pantry staples and restock overrides. |
 | `pending_actions.py` | Draft → confirm → execute audit trail for staged, human-confirmed changes. |
+| `members.py` | The named people in the household; every change records one as its actor. |
+| `household_items.py` | One identity per thing the household keeps: aliases, reversible merges, staple policy, preferences. |
+| `inventory_ledger.py` | Append-only observations and the current state derived from them. |
+| `observation_batches.py` | Proposed observations that wait for a member's review. |
+| `replenishment.py` | One need per item, with its reasons and a status a person moves. |
+| `constraints.py` | Hard constraints (allergens, dietary rules) and soft preferences, kept apart. |
+| `shopping_plans.py`, `plan_preferences.py` | Numbered, deterministic shopping plans, and how preferences ride on each line. |
+| `approvals.py` | Approvals bound to exactly what the member was shown. |
+| `reconciliation.py` | Receipts: what actually arrived, applied only after review. |
+| `check_reminders.py` | Rate-limited suggestions to check an item whose state is unknown or stale. |
+| `data_lifecycle.py` | Export, delete, and restore everything the household stored. |
+| `units.py` | Units, conversions, and package sizes. |
 
-**Fulfillment adapters** come next (backlog P1.11, P1.12): a retailer-neutral
+**Fulfillment adapters** (`fulfillment/`) sit behind a retailer-neutral
 interface with per-adapter declared capabilities (`export_list`,
-`open_search`, `draft_cart`, `deep_link_cart`, `read_cart`, `read_order`,
-`import_receipt`), starting with a plain list export that works with any
-store. Core logic never imports a retailer-specific model.
+`open_search`, `shopping_list_link`, `draft_cart`, `deep_link_cart`,
+`read_cart`, `read_order`, `import_receipt`). Two exist: a plain list
+export that works with any store, and an Instacart shopping list link. Core
+logic never imports a retailer-specific model.
 
 **Persistence.** `db/adapter.py` provides a thin abstraction over `sqlite3`
 and `psycopg2` so the same code runs locally on SQLite (with WAL mode for
@@ -197,10 +219,9 @@ steps are in the [runbook](docs/operations/data-lifecycle.md). Never edit
 `schema_migrations` by hand to skip a version.
 
 There is no separate worker process in production. The Discord bot
-(`python -m grocery_butler.bot`) is retired from deployment: RubotPaul is
-the household's Discord interface now, and it drives grocery-butler through
-`/api/v1` instead. The bot module stays in the codebase and can still be run
-locally (see [Discord bot (local only)](#discord-bot-local-only--retired-from-production)).
+(`python -m grocery_butler.bot`) is not deployed: RubotPaul handles Discord
+and drives grocery-butler through the API instead. The bot module stays in
+the codebase and can still be run locally (see [Discord bot (local only)](#discord-bot-local-only--retired-from-production)).
 The CLI is invoked ad-hoc as a single-shot process (no daemon).
 
 Production needs **no retailer configuration**. See
@@ -237,25 +258,25 @@ The ones the current code already enforces or must never break:
 
 ## Retailer Integration Status
 
-**Grocery Butler has no retailer integration, and does not support one built
-on private APIs.** The earlier Safeway integration, which talked to
+**Grocery Butler never signs in to a retailer, and does not support an
+integration built on private APIs.** The earlier Safeway integration, which talked to
 Safeway's undocumented web API with stored account credentials, was never
 verified against a real order and has been retired. See
 [ADR 0001](docs/adr/0001-pivot-from-private-safeway-api-to-authorized-fulfillment-adapters.md)
 for why.
 
-What that means today:
+What that means:
 
 - There is **no** Safeway (or other retailer) username, password, store id, or
   order-submission flag to configure. Don't add one.
 - Grocery Butler **cannot** build, review, or submit a retailer cart. Its
   output is a retailer-neutral shopping plan; checkout happens in the
   retailer's own app or site, by a person.
-- New fulfillment paths arrive only as authorized adapters, chosen after the
-  terms review in backlog P2.2. No adapter is built from undocumented
-  endpoints. The first chosen is Instacart's documented shopping list link
+- Fulfillment paths are authorized adapters only. No adapter is built from
+  undocumented endpoints. The one that reaches a retailer uses Instacart's
+  documented shopping list link
   ([ADR 0014](docs/adr/0014-instacart-developer-platform-as-first-handoff-adapter.md),
-  [research](docs/research/fulfillment-options.md)); it is not built yet.
+  [research](docs/research/fulfillment-options.md)).
 
 ### Fulfillment adapters
 
@@ -278,7 +299,7 @@ through `grocery_butler/fulfillment/registry.py`.
   declares the kinds it can guarantee; the rest come back on the handoff as
   unenforced, for a person to check.
 
-The one adapter today is the **list export** (`fulfillment/export.py`): any
+Two adapters exist. The **list export** (`fulfillment/export.py`) gives any
 plan version as a grouped checklist in text, JSON or CSV, for any store. It
 contacts nothing. Get it from `GET /api/v2/plans/{version}/export`.
 
@@ -355,11 +376,6 @@ sent with no amount and an issue says so.
 | `invalid_upc` | The stored UPC isn't 12 or 14 digits, or another line already used it; the line was sent by name. |
 
 Issues travel with the handoff result, whether or not a link was created.
-The plan builder doesn't put a UPC or an organic preference on a line yet,
-so those two paths are exercised only by tests today.
-
-The live-API verification plans that used to live here (#31, #32, #60) are
-superseded by the ADR.
 
 ## Code Choices
 
@@ -463,7 +479,7 @@ $EDITOR .env
 | Variable | When required | Purpose |
 |----------|---------------|---------|
 | `ANTHROPIC_API_KEY` | Always | Claude API access for parsing and consolidation. Missing key logs a startup warning and degrades to stub/saved-recipe paths rather than blocking boot. |
-| `APP_ENV` | Set by the Docker image | Set to `production` in the runtime image; arms fail-fast startup checks for `FLASK_SECRET_KEY` and `RUBOTPAUL_SHARED_SECRET` (see [Fail-fast startup checks](#fail-fast-startup-checks), issue #64). Leave unset for local dev. |
+| `APP_ENV` | Set by the Docker image | Set to `production` in the runtime image; arms fail-fast startup checks for `FLASK_SECRET_KEY` and `RUBOTPAUL_SHARED_SECRET` (see [Fail-fast startup checks](#fail-fast-startup-checks)). Leave unset for local dev. |
 | `RUBOTPAUL_SHARED_SECRET` | OpenClaw API | HMAC secret for `/api/v1` bearer tokens (shared with RubotPaul, the OpenClaw assistant). Required at boot when `APP_ENV=production`; otherwise only enforced per-request (401). |
 | `DISCORD_BOT_TOKEN` | Local bot runs only | Authenticates the (retired-from-production) Discord bot. |
 | `FLASK_SECRET_KEY` | Web (production) | Stable session signing key. Required at boot when `APP_ENV=production`; in dev, an unset key falls back to a random per-process key (see [Fail-fast startup checks](#fail-fast-startup-checks)). |
@@ -512,7 +528,7 @@ python -m grocery_butler restock show
 
 ## API Documentation
 
-Grocery Butler exposes the same domain through three distinct surface areas.
+Grocery Butler exposes the same domain through several surfaces.
 
 ### HTTP / Web API
 
@@ -631,7 +647,7 @@ unchanged. The blueprint lives in `grocery_butler/api.py` and is registered by
   (`invalid ingredient 2: ...`) and saves nothing. An ingredient holds one
   measurement only, a quantity and a unit: send `19 oz` or `1 can`, never a
   compound `1 × 19 oz can`. A package count and a package size cannot both
-  be stored today.
+  be stored.
 - **Optional ingredients:** an ingredient saved with `"is_optional": true`
   is one the recipe can be made without
   ([ADR 0025](docs/adr/0025-optional-recipe-ingredients-are-decided-per-plan.md)).
@@ -682,7 +698,7 @@ The contract is [`docs/api/v2.md`](docs/api/v2.md); the reasons are in
   parses with any doubt goes in as an observation batch. Nothing is recorded
   until a member confirms, corrects or rejects each proposal, and a review is
   applied all at once or not at all.
-- **Live today:** household members; household items with their aliases,
+- **What it covers:** household members; household items with their aliases,
   merges, policies, current state and history; observations a member states
   directly; observation batches; replenishment needs; shopping plans; handoffs
   to an outside service behind an approval; receipts; check reminders;
@@ -911,10 +927,9 @@ item's current state is derived on read from its latest valid observation,
 and becomes `unknown` once that observation is older than its category's
 freshness window (7 days for produce, meat, bakery and deli; 10 for dairy;
 30 for beverages and other; 60 for frozen and dry goods). The snapshot
-always says what was last stated, by whom, and when. For now the
-`household_inventory` table is still what the dashboard and the shopping
-list read; every status change through `PantryManager` is also written to
-the ledger.
+always says what was last stated, by whom, and when. The dashboard and the
+older shopping list read the `household_inventory` table; every status
+change through `PantryManager` is also written to the ledger.
 
 **Replenishment needs ([ADR 0008](docs/adr/0008-explicit-replenishment-needs.md)).**
 `grocery_butler/replenishment.py` records that an item should be bought.
@@ -924,12 +939,11 @@ A need has a status (`suggested`, `approved`, `deferred`, `dismissed`,
 record of every status change with its actor. An item has at most one open
 need, so an item wanted for two reasons is one need listing both. Inventory
 observations raise and withdraw suggestions; only a person approves, defers
-or dismisses, and nothing is marked received automatically. The shopping
-list still reads the older restock queue; it moves to needs with shopping
-plans.
+or dismisses, and nothing is marked received automatically. Shopping plans
+are built from needs; the older shopping list reads the restock queue.
 
 **Approval envelopes ([ADR 0010](docs/adr/0010-immutable-approval-envelopes.md)).**
-`grocery_butler/approvals.py` is how anything gets approved from here on. An
+`grocery_butler/approvals.py` is how anything gets approved. An
 envelope stores exactly what a member is asked to approve, with its hash and
 a fingerprint of the state it was built from. Approving means sending back
 the hash of what was shown. Executing reads the content from the envelope,
@@ -987,7 +1001,7 @@ No quantity is needed for any of them. An item may also have a target
 amount (say, 2 bags), which becomes the amount on the plan when nothing else
 states one, and a cadence hint. A member can always ask for an item by name,
 whatever its policy. Set a policy with `PATCH /api/v2/items/{id}`; the
-dashboard's pantry page still adds and removes staples, which sets and
+dashboard's pantry page adds and removes staples, which sets and
 clears `replenish_when_low`.
 
 **Shopping plans ([ADR 0011](docs/adr/0011-versioned-deterministic-shopping-plans.md)).**
@@ -998,8 +1012,8 @@ part, so the same inputs always give the same plan and the same hash. Each
 plan is a numbered version that is never changed; a change in the inputs
 makes the next version. Amounts come only from recipes; a line that only a
 need put there has no amount and means "the usual". The older shopping list
-(`/api/v1/shopping-list/preview` and the dashboard page) still works as
-before and is retired with v1.
+(`/api/v1/shopping-list/preview` and the dashboard page) is separate and
+does not read plans.
 
 **Optional recipe ingredients ([ADR 0025](docs/adr/0025-optional-recipe-ingredients-are-decided-per-plan.md)).**
 `recipe_ingredients.is_optional` (migration 027) marks an ingredient the
@@ -1068,26 +1082,51 @@ scripts pin flags so local and CI behavior match.
 ```
 grocery-butler/
 ├── grocery_butler/
-│   ├── __init__.py
 │   ├── __main__.py             # `python -m grocery_butler` entry point
-│   ├── app.py                  # Flask web application
-│   ├── bot.py                  # Discord bot
+│   ├── app.py                  # Flask app factory and HTML dashboard
+│   ├── api.py                  # /api/v1 blueprint
+│   ├── api_v2.py               # /api/v2 capability API (OpenClaw)
+│   ├── auth_middleware.py      # HMAC bearer tokens for both APIs
+│   ├── idempotency.py          # Idempotency records for /api/v2 changes
+│   ├── network_guard.py        # Tailnet-only boundary guard
+│   ├── web_security.py         # Browser security baseline for the dashboard
 │   ├── cli.py                  # argparse CLI
+│   ├── bot.py                  # Discord bot (local only)
 │   ├── config.py               # .env loader + Config dataclass
+│   ├── models.py               # Pydantic models + enums
+│   ├── units.py                # Units, conversions and package sizes
 │   ├── claude_utils.py         # Anthropic SDK wrapper
 │   ├── prompt_loader.py        # Prompt template loader
 │   ├── prompts/                # Claude prompt templates
-│   ├── models.py               # Pydantic models + enums
 │   ├── meal_parser.py          # Recipe / meal name -> ParsedMeal
 │   ├── recipe_store.py         # Recipes + staples + brand prefs
 │   ├── pantry_manager.py       # Inventory CRUD + NL parsing
 │   ├── consolidator.py         # Multi-meal -> shopping list
+│   ├── shopping_list_store.py  # Saved shopping lists
 │   ├── pending_actions.py      # Draft -> confirm -> execute audit trail
+│   ├── members.py              # Named household members
+│   ├── household_items.py      # Canonical items, aliases and merges
+│   ├── inventory_ledger.py     # Append-only observations and derived state
+│   ├── observation_batches.py  # Proposed observations awaiting review
+│   ├── replenishment.py        # Needs, their reasons and status
+│   ├── constraints.py          # Hard constraints and soft preferences
+│   ├── shopping_plans.py       # Versioned, deterministic shopping plans
+│   ├── plan_preferences.py     # Preferences carried on a plan line
+│   ├── approvals.py            # Approval envelopes
+│   ├── reconciliation.py       # Receipts and their review
+│   ├── check_reminders.py      # Rate-limited check suggestions
 │   ├── data_lifecycle.py       # Export, delete and restore all household data
 │   ├── observability.py        # Audit events and correlation ids
 │   ├── metrics.py              # Operational metrics
 │   ├── retries.py              # Bounded, logged retries
-│   ├── api.py                  # /api/v1 blueprint (OpenClaw)
+│   ├── fulfillment/
+│   │   ├── base.py             # The adapter interface and capabilities
+│   │   ├── registry.py         # Which adapters exist
+│   │   ├── runner.py           # Runs an adapter with retries and an audit trail
+│   │   ├── export.py           # List export for any store
+│   │   ├── handoffs.py         # Draft, approve, execute a handoff
+│   │   ├── wording.py          # What is said about a handoff
+│   │   └── instacart/          # Shopping list link adapter
 │   ├── db/
 │   │   ├── adapter.py          # SQLite/Postgres adapter
 │   │   ├── migrate.py          # Schema migrations
@@ -1097,12 +1136,17 @@ grocery-butler/
 │   ├── templates/              # Jinja2 templates
 │   └── static/                 # Pico CSS + assets
 ├── tests/                      # pytest suite (>=90% coverage)
+│   ├── e2e/                    # Real components wired together
+│   └── browser/                # The dashboard driven in Chromium
 ├── scripts/                    # Quality control scripts
+├── openclaw/grocery-butler/    # The skill OpenClaw reads, and its signing client
 ├── .github/workflows/          # CI/CD pipelines
 ├── .claude/                    # AI subagents and skills
 ├── docs/
 │   ├── OPENCLAW_ERP_BACKLOG.md # Product backlog and delivery sequence
-│   └── adr/                    # Architecture decision records
+│   ├── adr/                    # Architecture decision records
+│   ├── api/                    # API contracts
+│   └── operations/             # Runbooks
 ├── plans/                      # Historical build plans (superseded)
 ├── pyproject.toml              # Tool configuration
 ├── deploy/vps/                 # compose.yaml and env.example for the server
@@ -1363,7 +1407,7 @@ network boundary guard:
 ### Fail-fast startup checks
 
 The Docker image sets `APP_ENV=production` (see the `Dockerfile`), which
-arms startup checks in `create_app()` (issue #64):
+arms startup checks in `create_app()`:
 
 - Missing or empty `FLASK_SECRET_KEY` or `RUBOTPAUL_SHARED_SECRET` raises
   `RuntimeError` and the process refuses to boot — a misconfigured deploy
