@@ -94,7 +94,7 @@ actually arrived. See
 
 Grocery Butler is a **small monolith with one source of truth**. A single
 shared database and domain layer sit behind thin channel adapters. OpenClaw
-(today through RubotPaul, the household's OpenClaw assistant) is the primary
+(today through RubotPaul, an OpenClaw assistant) is the primary
 operator; the web dashboard and CLI cover direct use.
 
 ```
@@ -166,8 +166,8 @@ changes are numbered SQL migrations in `db/migrations/`, applied by
 
 ### Process Topology
 
-In production the system builds and runs from the `Dockerfile`, on the
-household's own server beside Postgres
+In production the system builds and runs from the `Dockerfile`, on a
+self-hosted server beside Postgres
 ([ADR 0021](docs/adr/0021-self-host-the-dogfood-on-the-openclaw-server.md)).
 The image
 boots into `docker-entrypoint.sh`, which applies any pending schema
@@ -464,7 +464,7 @@ $EDITOR .env
 |----------|---------------|---------|
 | `ANTHROPIC_API_KEY` | Always | Claude API access for parsing and consolidation. Missing key logs a startup warning and degrades to stub/saved-recipe paths rather than blocking boot. |
 | `APP_ENV` | Set by the Docker image | Set to `production` in the runtime image; arms fail-fast startup checks for `FLASK_SECRET_KEY` and `RUBOTPAUL_SHARED_SECRET` (see [Fail-fast startup checks](#fail-fast-startup-checks), issue #64). Leave unset for local dev. |
-| `RUBOTPAUL_SHARED_SECRET` | OpenClaw API | HMAC secret for `/api/v1` bearer tokens (shared with RubotPaul, the household's OpenClaw assistant). Required at boot when `APP_ENV=production`; otherwise only enforced per-request (401). |
+| `RUBOTPAUL_SHARED_SECRET` | OpenClaw API | HMAC secret for `/api/v1` bearer tokens (shared with RubotPaul, the OpenClaw assistant). Required at boot when `APP_ENV=production`; otherwise only enforced per-request (401). |
 | `DISCORD_BOT_TOKEN` | Local bot runs only | Authenticates the (retired-from-production) Discord bot. |
 | `FLASK_SECRET_KEY` | Web (production) | Stable session signing key. Required at boot when `APP_ENV=production`; in dev, an unset key falls back to a random per-process key (see [Fail-fast startup checks](#fail-fast-startup-checks)). |
 | `DATABASE_PATH` | SQLite (dev) | Path to the local SQLite file. Defaults to `mealbot.db`. |
@@ -592,7 +592,7 @@ routes are server-rendered HTML except where noted.
 
 ### OpenClaw Integration (/api/v1)
 
-RubotPaul (the household's OpenClaw assistant) drives grocery-butler through a
+RubotPaul (an OpenClaw assistant) drives grocery-butler through a
 JSON API served by the same web process as the HTML UI — the web UI is
 unchanged. The blueprint lives in `grocery_butler/api.py` and is registered by
 `create_app()`.
@@ -1127,7 +1127,7 @@ See `CLAUDE.md` for the full engineering culture document.
 
 ## Deploying
 
-Grocery Butler runs on the household's own server, the one OpenClaw already
+Grocery Butler runs on a self-hosted server, the one OpenClaw already
 runs on ([ADR 0021](docs/adr/0021-self-host-the-dogfood-on-the-openclaw-server.md)).
 `deploy/vps/compose.yaml` starts two containers: the app, built from this
 repository's `Dockerfile`, and Postgres. The step-by-step runbook is
