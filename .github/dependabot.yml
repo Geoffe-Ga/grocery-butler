@@ -1,0 +1,74 @@
+# Dependabot version updates, and how its security updates are grouped.
+#
+# Alerts and security updates are repository settings (Settings > Advanced
+# Security). This file cannot turn them on.
+#
+# Each ecosystem gets one weekly pull request for its minor and patch updates,
+# so CI runs once and one merge covers them. A major version comes alone,
+# because it may need code changes.
+version: 2
+
+updates:
+  # The app, its development tools, and the graph builder.
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /scripts/graph
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Los_Angeles
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Los_Angeles
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Los_Angeles
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # The app image and its Postgres are not here: python:3.13-slim and postgres:16
+  # are moving tags, which a rebuild refreshes, and the nightly container scan
+  # checks the image. A new major or Python version is a person's decision.
