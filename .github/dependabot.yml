@@ -4,8 +4,9 @@
 # Security). This file cannot turn them on.
 #
 # Each ecosystem gets one weekly pull request for its minor and patch updates,
-# so CI runs once and one merge covers them. A major version comes alone,
-# because it may need code changes.
+# so CI runs once and one merge covers them. Major versions are skipped: they
+# may need code changes, so a person moves those. An ignore by update type does
+# not hold back security updates, so a fix that needs a major version still comes.
 version: 2
 
 updates:
@@ -30,6 +31,9 @@ updates:
       security:
         applies-to: security-updates
         patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: pre-commit
     directory: /
@@ -49,6 +53,9 @@ updates:
       security:
         applies-to: security-updates
         patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: github-actions
     directory: /
@@ -68,6 +75,9 @@ updates:
       security:
         applies-to: security-updates
         patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
 
   # The app image and its Postgres are not here: python:3.13-slim and postgres:16
   # are moving tags, which a rebuild refreshes, and the nightly container scan
