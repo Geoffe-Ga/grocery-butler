@@ -43,4 +43,4 @@ pre-commit==4.7.0
 # YAML parsing (tests/test_ci_triggers.py, tests/test_workflows.py) and type stubs
 PyYAML==6.0.4
 types-PyYAML==6.0.12.20261122
-types-psycopg2==2.9.21.20261122
+types-psycopg2==2.9.21.20261206
