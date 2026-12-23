@@ -11,11 +11,11 @@ pytest-cov==7.1.0
 pytest-mock==3.17.0
 pytest-asyncio==1.5.0
 pytest-timeout==2.4.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 
 # Lint, format (ruff does both), types, docstrings
-ruff==0.17.6
-mypy==2.4.1
+ruff==0.17.8
+mypy==2.5.0
 interrogate==1.7.0
 
 # Security
@@ -35,12 +35,12 @@ twine==7.0.0
 
 # Browser tests (tests/browser, ADR 0022). It downloads the Chromium build it
 # was released with: ./scripts/install-browser.sh
-playwright==1.65.2
+playwright==1.66.1
 
 # Hooks
 pre-commit==4.7.0
 
 # YAML parsing (tests/test_ci_triggers.py, tests/test_workflows.py) and type stubs
-PyYAML==6.0.4
+PyYAML==6.0.5
 types-PyYAML==6.0.12.20261122
 types-psycopg2==2.9.21.20261122
