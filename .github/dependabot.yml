@@ -24,10 +24,11 @@ updates:
       prefix: build
       include: scope
     groups:
+      # No update-types here: Dependabot can't tell the level of some of these
+      # updates and would open each on its own. The ignore rule skips majors.
       minor-and-patch:
         applies-to: version-updates
         patterns: ["*"]
-        update-types: [minor, patch]
       security:
         applies-to: security-updates
         patterns: ["*"]
@@ -46,16 +47,30 @@ updates:
       prefix: build
       include: scope
     groups:
+      # No update-types here: Dependabot can't tell the level of some of these
+      # updates and would open each on its own. The ignore rules skip majors.
       minor-and-patch:
         applies-to: version-updates
         patterns: ["*"]
-        update-types: [minor, patch]
       security:
         applies-to: security-updates
         patterns: ["*"]
     ignore:
+      # Works only for tags without a leading "v".
       - dependency-name: "*"
         update-types: [version-update:semver-major]
+      # Dependabot can't read "v1.2.3" as a version, so the rule above misses these.
+      # Raise the number when you move a hook to a new major version.
+      - dependency-name: "https://github.com/pre-commit/pre-commit-hooks"
+        versions: [">=7"]
+      - dependency-name: "https://github.com/jendrikseipp/vulture"
+        versions: [">=3"]
+      - dependency-name: "https://github.com/shellcheck-py/shellcheck-py"
+        versions: [">=1"]
+      - dependency-name: "https://github.com/Yelp/detect-secrets"
+        versions: [">=2"]
+      - dependency-name: "https://github.com/compilerla/conventional-pre-commit"
+        versions: [">=5"]
 
   - package-ecosystem: github-actions
     directory: /
