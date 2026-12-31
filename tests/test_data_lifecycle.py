@@ -45,7 +45,7 @@ from grocery_butler.observation_batches import ObservationBatches
 from grocery_butler.replenishment import ReplenishmentNeeds
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 NOW = dt.datetime(2026, 11, 26, 12, 0, tzinfo=dt.UTC)
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -55,6 +55,16 @@ ACTOR = "lifecycle-test"
 def _clock() -> dt.datetime:
     """Return a fixed time."""
     return NOW
+
+
+def _clock_of(backup: dict[str, Any]) -> Callable[[], dt.datetime]:
+    """Return a clock stopped at the moment a backup was taken.
+
+    A stock state goes stale 30 days after it was observed, so a restored
+    fixture is read as of its own export, never as of today.
+    """
+    exported_at = dt.datetime.fromisoformat(backup["exported_at"])
+    return lambda: exported_at
 
 
 def _populate(db_path: str) -> None:
@@ -633,7 +643,7 @@ class TestFixtureBackup:
         oat = HouseholdItemStore(path).resolve("oat drink")
         assert oat is not None
         assert oat.name == "oat milk"
-        snapshot = InventoryLedger(path).snapshot(oat.id)
+        snapshot = InventoryLedger(path, clock=_clock_of(backup)).snapshot(oat.id)
         assert snapshot.state is StockState.LOW
         rules = HouseholdRules(path).list_hard()
         assert [rule.value for rule in rules] == ["sesame"]
@@ -705,7 +715,8 @@ class TestPostgres:
         assert [m.key for m in MemberStore(pg_url).list_members()] == ["geoff"]
         oat = HouseholdItemStore(pg_url).resolve("oat drink")
         assert oat is not None
-        assert InventoryLedger(pg_url).snapshot(oat.id).state is StockState.LOW
+        ledger = InventoryLedger(pg_url, clock=_clock_of(backup))
+        assert ledger.snapshot(oat.id).state is StockState.LOW
 
     def test_a_sqlite_backup_is_refused(self, pg_url: str) -> None:
         """A backup from the other dialect is refused before any change."""
